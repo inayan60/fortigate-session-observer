@@ -59,6 +59,7 @@ def command(channel, text):
 
 def parse(output, links):
     result = {}
+    structural_records = 0
     for block in output.split('session info:')[1:]:
         serial = re.search(r'\bserial=([0-9a-f]+)', block)
         counters = re.search(r'statistic\(bytes/packets/allow_err\):\s*org=(\d+)/\d+/\d+\s+reply=(\d+)', block)
@@ -66,6 +67,7 @@ def parse(output, links):
         flow = re.search(r'hook=\w+ dir=org act=\w+\s+(\d+\.\d+\.\d+\.\d+):(\d+)->(\d+\.\d+\.\d+\.\d+):(\d+)', block)
         if not all((serial, counters, dev, flow)):
             continue
+        structural_records += 1
         link = int(dev[2])
         if link not in links or int(dev[1]) in links:
             continue
@@ -74,6 +76,11 @@ def parse(output, links):
         key = (serial[1], link, *flow.groups(), proto[1] if proto else '')
         app = re.search(r'\bapp=(\d+)', block)
         result[key] = (int(counters[1]), int(counters[2]), user[1] if user else '', flow[1], link, flow[3], app[1] if app else '0')
+    # Count structure before WAN filtering: irrelevant sessions are still readable.
+    # An explicit zero-session summary is valid only without session markers.
+    documented_empty = 'session info:' not in output and re.search(r'^\s*total session\s*[:=]\s*0\s*$', output, re.M)
+    if structural_records == 0 and not documented_empty:
+        raise RuntimeError('Session response not recognized')
     return result
 
 
@@ -197,8 +204,6 @@ def snapshot(channel, links):
     start = time.monotonic()
     raw = command(channel, 'diagnose sys session list')
     end = time.monotonic()
-    if 'session info:' not in raw and not re.search(r'total session\s*[:=]\s*0', raw):
-        raise RuntimeError('Session response not recognized')
     return parse(raw, links), (start + end) / 2, end - start
 
 
@@ -224,6 +229,9 @@ def main():
         parser.error('Live collection requires --config-dir and interval >= 10 seconds')
     directory = args.config_dir
     firewall = json.loads((directory / 'firewall.json').read_text())
+    enable_hostnames = firewall.get('enable_hostnames', False)
+    if type(enable_hostnames) is not bool:
+        raise ValueError('enable_hostnames must be a JSON boolean')
     if not firewall.get('interfaces') or not isinstance(firewall['interfaces'], list):
         raise ValueError('Explicit nonempty interfaces list required')
     influx = json.loads((directory / 'influx.json').read_text())
@@ -232,7 +240,7 @@ def main():
     if not isinstance(apps, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in apps.items()):
         raise ValueError('Application map must contain string IDs and names')
     asn_lookup = ASNLookup(args.state_dir / 'asn-cache.json', enabled=args.enable_asn)
-    hostnames = HostnameLookup(firewall, firewall.get('https_sha256', '')) if firewall.get('enable_hostnames') else None
+    hostnames = HostnameLookup(firewall, firewall.get('https_sha256', '')) if enable_hostnames else None
     client = None
     try:
         client, channel, links = connect(firewall, directory)

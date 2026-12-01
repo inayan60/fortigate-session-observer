@@ -89,6 +89,69 @@ class CollectorTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 snapshot(Mock(), LINKS)
 
+    def test_changed_session_layout_fails_before_success_metrics(self):
+        changed = flow().replace('statistic(bytes/packets/allow_err):', 'changed-counter-layout:')
+        with patch('collector.command', return_value=changed), patch('collector.line_protocol') as serialize:
+            with self.assertRaisesRegex(RuntimeError, 'Session response not recognized'):
+                sessions, _, duration = snapshot(Mock(), LINKS)
+                serialize(aggregate({}, sessions, 10), LINKS, 0, 10, duration)
+            serialize.assert_not_called()
+
+    def test_documented_empty_snapshot_succeeds(self):
+        for text in ('total session: 0\n', 'total session = 0\n'):
+            with self.subTest(text=text), patch('collector.command', return_value=text):
+                sessions, _, duration = snapshot(Mock(), LINKS)
+                self.assertEqual(sessions, {})
+                payload = line_protocol(aggregate({}, sessions, 10), LINKS, 0, 10, duration)
+                self.assertEqual(payload.count('success=1i,hosts=0i'), 2)
+
+    def test_valid_irrelevant_sessions_succeed_after_wan_filtering(self):
+        for text in (flow(src=7, dst=12), flow(dst=9)):
+            with self.subTest(text=text), patch('collector.command', return_value=text):
+                sessions, _, duration = snapshot(Mock(), LINKS)
+                self.assertEqual(sessions, {})
+                payload = line_protocol(aggregate({}, sessions, 10), LINKS, 0, 10, duration)
+                self.assertEqual(payload.count('success=1i,hosts=0i'), 2)
+
+    def test_unreadable_markers_cannot_masquerade_as_empty(self):
+        for text in ('session info: changed layout\ntotal session: 0\n', 'total session: 01\n'):
+            with self.subTest(text=text), patch('collector.command', return_value=text):
+                with self.assertRaises(RuntimeError):
+                    snapshot(Mock(), LINKS)
+
+    def test_malformed_hostname_boolean_fails_before_any_network(self):
+        from collector import main
+        for value in ('false', 'true', '', 0, 1, None, [], {}):
+            config = {'interfaces': ['wan1'], 'enable_hostnames': value}
+            with self.subTest(value=value), patch('sys.argv', ['collector.py', '--config-dir', 'config']), \
+                    patch('collector.Path.read_text', return_value=json.dumps(config)), \
+                    patch('collector.connect') as ssh, patch('collector.HostnameLookup') as hostnames, \
+                    patch('collector.ASNLookup') as asn, patch('enrichment.http.client.HTTPSConnection') as https:
+                with self.assertRaisesRegex(ValueError, 'enable_hostnames must be a JSON boolean'):
+                    main()
+                ssh.assert_not_called()
+                hostnames.assert_not_called()
+                asn.assert_not_called()
+                https.assert_not_called()
+
+    def test_literal_hostname_boolean_and_omission_keep_opt_in_semantics(self):
+        from collector import main
+        for setting, expected in (({}, False), ({'enable_hostnames': False}, False), ({'enable_hostnames': True}, True)):
+            config = {'interfaces': ['wan1'], **setting}
+            with self.subTest(setting=setting), patch('sys.argv', ['collector.py', '--config-dir', 'config']), \
+                    patch('collector.Path.read_text', return_value=json.dumps(config)), \
+                    patch('collector.connect', side_effect=RuntimeError('Stop before network')), \
+                    patch('collector.HostnameLookup') as hostnames, patch('collector.ASNLookup'):
+                with self.assertRaisesRegex(RuntimeError, 'Stop before network'):
+                    main()
+                self.assertEqual(hostnames.call_count, int(expected))
+
+    def test_asn_enabled_boolean_rejects_truthy_strings_before_workers(self):
+        with patch('enrichment.ThreadPoolExecutor') as workers:
+            with self.assertRaisesRegex(ValueError, 'enabled must be a boolean'):
+                ASNLookup(Path('unused-cache.json'), enabled='false')
+            workers.assert_not_called()
+
     def test_ssh_unknown_host_rejected(self):
         import paramiko
         client = Mock()

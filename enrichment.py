@@ -18,6 +18,8 @@ import dns.resolver
 
 class ASNLookup:
     def __init__(self, path, enabled=True):
+        if type(enabled) is not bool:
+            raise ValueError('enabled must be a boolean')
         self.path = Path(path)
         self.enabled = enabled
         self.lock = threading.Lock()
