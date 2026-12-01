@@ -1,0 +1,10 @@
+{
+  "host": "firewall.example.invalid",
+  "username": "observer@example.invalid",
+  "interfaces": [
+    "wan1",
+    "wan2"
+  ],
+  "enable_hostnames": false,
+  "https_port": 443
+}

@@ -1,0 +1,28 @@
+session info: proto=6
+statistic(bytes/packets/allow_err): org=100/1/0 reply=200/2/0
+dev=12->7/7->12
+serial=abc
+user=demo@example.invalid
+hook=post dir=org act=snat 192.0.2.10:1234->192.0.2.80:443
+app=1001
+session info: proto=6
+statistic(bytes/packets/allow_err): org=100/1/0 reply=200/2/0
+dev=12->8/7->12
+serial=def
+user=demo@example.invalid
+hook=post dir=org act=snat 192.0.2.11:1234->192.0.2.80:443
+app=1001
+session info: proto=6
+statistic(bytes/packets/allow_err): org=1000/1/0 reply=1000/2/0
+dev=12->7/7->12
+serial=aaa
+user=demo@example.invalid
+hook=post dir=org act=snat 192.0.2.12:1234->192.0.2.80:443
+app=1001
+session info: proto=6
+statistic(bytes/packets/allow_err): org=100/1/0 reply=200/2/0
+dev=7->12/7->12
+serial=bbb
+user=demo@example.invalid
+hook=post dir=org act=snat 192.0.2.10:1234->192.0.2.80:443
+app=1001
