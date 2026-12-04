@@ -1,6 +1,8 @@
 """Offline contracts for the generated dashboards and synthetic publication data."""
 import ipaddress
 import json
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -75,6 +77,34 @@ class DashboardTests(unittest.TestCase):
                              if values['ip'][i] == source['ip'] and values['wan'][i] == wan)
                 self.assertAlmostEqual(amount, source['total_bps'])
         self.assertIn('rows=rows.filter(r=>r.ip===selected && r.wan===wan)', p['options']['getOption'])
+
+    def test_flux_trend_has_explicit_time_order(self):
+        for p in build(False)['panels']:
+            if p['id'] in (50, 51):
+                for t in p['targets']:
+                    if t['refId'] in ('A', 'B'):
+                        self.assertIn('sort(columns: ["_time"])', t['query'])
+
+    def test_demo_instructions_only_offer_available_selection(self):
+        detail = next(p for p in panels(build(True)['panels']) if p['id'] == 55)
+        self.assertNotIn('Também é possível selecionar o IP nas tabelas de detalhes.', detail['options']['getOption'])
+        self.assertIn('selecione outro usuário no ranking', detail['options']['getOption'])
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is required for the JavaScript runtime regression')
+    def test_latest_value_is_chronological_even_for_shuffled_frames(self):
+        code = (ROOT/'grafana/operator.js').read_text(encoding='utf-8')
+        script = '''const fn=new Function('context', CODE);
+const results=[];
+for(const points of [[[3000,900],[1000,100],[2000,500]],[[2000,500],[3000,900],[1000,100]]]) {
+ const context={panel:{chart:{getWidth:()=>600,getHeight:()=>650,off:()=>{},on:()=>{}},data:{series:[
+ {refId:'A',fields:[{name:'Time',type:'time',values:points.map(p=>p[0])},
+ {name:'Value',type:'number',values:points.map(p=>p[1])}]}]}},grafana:{theme:{isDark:true}}};
+ const option=fn(context);results.push(option.series[0].data);
+}
+console.log(JSON.stringify(results));'''.replace('CODE', json.dumps(code))
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True, check=True)
+        for points in json.loads(result.stdout):
+            self.assertEqual(points, [[1000, 100], [2000, 500], [3000, 900]])
 
 
 if __name__ == '__main__':

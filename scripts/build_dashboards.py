@@ -138,6 +138,7 @@ def build(demo=False):
                 flux = '''from(bucket: ${bucket:doublequote}) |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
   |> filter(fn: (r) => r._measurement == "fortigate_consumer" and r.wan == "WAN" and r._field == "FIELD")
   |> group(columns: ["_time"]) |> sum() |> group() |> keep(columns: ["_time", "_value"])
+  |> sort(columns: ["_time"])
 '''.replace('WAN', wan).replace('FIELD', field)
                 targets.append(query(flux, ref, ds))
             age = '''from(bucket: ${bucket:doublequote}) |> range(start: -15m)
@@ -174,6 +175,8 @@ def build(demo=False):
                            ('Não identificado', 'Não identificado', .06), ('Outros destinos', 'Agrupado', .04)])]
         detail_targets = target_frames([rows_frame('A', detail_rows)])
         detail_code = detail_code.replace('rows.sort(', 'rows=rows.filter(r=>r.ip===selected && r.wan===wan);\nrows.sort(')
+        detail_code = detail_code.replace('Também é possível selecionar o IP nas tabelas de detalhes.',
+                                          'Na demo, volte ao dashboard e selecione outro usuário no ranking.')
     else:
         detail_targets = [query(snapshot_query('wan1', 'fortigate_consumer_detail', selected=True), 'A', ds)]
     detail_panel = {'id': 55, 'title': 'Acessos do usuário · '+('DEMO fictícia' if demo else 'selecione no ranking'),

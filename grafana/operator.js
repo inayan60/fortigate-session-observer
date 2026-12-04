@@ -17,7 +17,7 @@ const traffic = ref => {
   const tf = s?.fields.find(f => f.type === 'time');
   const vf = s?.fields.find(f => f.type === 'number' && f.name.includes(suffix)) || s?.fields.find(f => f.type === 'number');
   const ts = values(tf), vs = values(vf);
-  return vs.map((v,i) => [Number(ts[i]), numeric(v) ? Number(v) : null]).filter(p=>Number.isFinite(p[0]));
+  return vs.map((v,i) => [Number(ts[i]), numeric(v) ? Number(v) : null]).filter(p=>Number.isFinite(p[0])).sort((a,b)=>a[0]-b[0]);
 };
 const down = traffic('A'), up = traffic('B');
 const last = data => data.filter(p=>p[1] !== null).at(-1)?.[1];
