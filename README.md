@@ -4,6 +4,26 @@ Estimativas de consumo IPv4 por origem e interface de saída, calculadas pela di
 
 **Não é um medidor de capacidade do link.** Sessões que começam e terminam entre amostras não são observadas; uma sessão nova ou com contadores reiniciados só passa a contribuir depois de duas amostras compatíveis.
 
+## Dashboard e demonstração
+
+Visão por WAN com superfícies transparentes, download/upload e ranking. As tabelas permanecem diretamente acessíveis. Clique no nome ou na barra do usuário para abrir aplicações/domínios, IPs de destino e taxas estimadas, sem acrescentar números à tela principal.
+
+**Capturas reais de uma instância Grafana 12.1.1 local isolada, com Business Charts 7.0.0 e TestData. Todos os usuários, IPs, domínios, aplicações e séries de tráfego são fictícios. Não houve conexão com firewall ou banco de produção.** Os PNGs foram recortados e seus metadados removidos, sem substituir conteúdo de uma captura real.
+
+### Visão geral
+
+![Dois links e rankings com dados inteiramente fictícios](docs/images/dashboard-overview.png)
+
+### Consumidores e destinos
+
+![Tabela sintética com endereços de documentação e domínios example.invalid](docs/images/dashboard-consumers.png)
+
+### Acessos de um usuário
+
+![Detalhe sintético com aplicação, destino e evidência explícita](docs/images/dashboard-user-accesses.png)
+
+`Video.Demo`, `Collaboration.Demo` e a evidência `FortiGate` nas capturas são classificações simuladas, não assinaturas reais. Pequenas diferenças entre números exibidos decorrem do arredondamento.
+
 ## Arquitetura
 
 ```text
@@ -11,13 +31,21 @@ FortiGate SSH → parser de sessões → delta de bytes/tempo → agregação po
                                                        ↓
                       mapa local de aplicações + ASN/logs HTTPS opcionais
                                                        ↓
-                          InfluxDB v2 write API → Grafana / InfluxQL
+                          InfluxDB v2 write API → Grafana / Flux ou InfluxQL
 ```
 
 - `collector.py`: leitura paginada com timeout e limite de 64 MiB, descoberta de índices das interfaces explicitamente selecionadas, parser, deltas, enriquecimento e line protocol.
 - `enrichment.py`: cache ASN com consultas DNS limitadas e consulta de hostname nos logs HTTPS. O hostname exige correspondência de sessão, origem, destino, portas e protocolo; não é inferido de um IP compartilhado.
 - `fixtures/`: duas amostras inteiramente sintéticas com duas saídas, sessão nova, reset, fluxo de entrada e bloco incompleto.
-- `grafana/dashboard.json`: painel independente, com datasource escolhido na importação, sem UID de uma instalação existente.
+- `grafana/dashboard.json`: painel básico InfluxQL anterior, preservado para compatibilidade.
+- `grafana/dashboard-flux.json`: visão por WAN e detalhamento por usuário, com fonte escolhida na importação.
+- `grafana/dashboard-demo.json`: demonstração sintética usando TestData; reproduz os prints sem firewall, banco ou credenciais.
+
+### Detalhamento sem atribuição indevida
+
+`fortigate_consumer` mantém o total por origem/WAN e seu destino principal, que **não explica sozinho todo o consumo**. O novo measurement `fortigate_consumer_detail` guarda até cinco pares destino/aplicação para cada uma das vinte principais origens por WAN. Um sexto slot, **Outros destinos**, soma exatamente o restante medido. Destinos/aplicações são fields, não tags de cardinalidade aberta.
+
+Agregados, detalhes e heartbeat compartilham timestamp. As consultas Flux exigem correspondência com a amostra recente, evitando exibir grupos antigos como atuais. O detalhe distingue aplicação reconhecida, domínio observado numa sessão e **Não identificado**; não infere serviços por ASN, SSL ou navegador. Um domínio observado na sessão predominante é evidência dessa conexão, não de todas as conexões do grupo. A correlação não valida o início temporal da sessão contra eventual reutilização futura do identificador/fluxo.
 
 ## Execução offline
 
@@ -29,6 +57,8 @@ python -m venv .venv
 .venv/Scripts/python -m pip install -r requirements.txt
 .venv/Scripts/python -m unittest -v
 .venv/Scripts/python collector.py --demo
+python scripts/build_dashboards.py
+python scripts/check_publication.py
 # Linux/macOS: use .venv/bin/python no lugar de .venv/Scripts/python
 ```
 
@@ -60,9 +90,19 @@ A coleta envia `diagnose netlink interface list <interface>`, `diagnose sys sess
 
 ### Grafana
 
-Importe `grafana/dashboard.json` pela interface de importação e escolha uma fonte InfluxDB configurada para **InfluxQL**. O armazenamento usa `/api/v2/write`; em InfluxDB 2, InfluxQL requer o mapeamento DBRP e autenticação de consulta apropriados. O painel não cria datasource, bucket, permissões ou DBRP. Para uma fonte exclusivamente Flux, adapte as consultas.
+Instale **Business Charts 7.x** (`volkovlabs-echarts-panel`, Grafana 11/12), ou uma versão compatível com sua instalação. Importe o JSON pela interface de importação e selecione a fonte solicitada:
 
-O painel mostra consumo estimado e última amostra de sucesso, não um SLA. A última amostra dentro da janela pode ser antiga; confira o horário e a frequência da coleta antes de interpretar um valor. Não foi realizado teste de renderização em uma instância Grafana.
+| Arquivo | Fonte | Finalidade |
+|---|---|---|
+| `grafana/dashboard-demo.json` | TestData integrado ao Grafana | Demo sem firewall, banco ou credenciais; reproduz os prints. |
+| `grafana/dashboard-flux.json` | InfluxDB com Flux | Visão por WAN e detalhes do coletor. |
+| `grafana/dashboard.json` | InfluxDB com InfluxQL | Painel básico anterior. |
+
+Na versão Flux, ajuste a constante oculta `bucket` ao nome do seu bucket. `wan1`/`wan2` são exemplos; adapte filtros e rótulos se as interfaces forem outras. Esta edição mostra **somas estimadas de sessões**, não contadores autoritativos de interface. Os dashboards não criam datasource, bucket, retenção, permissões ou DBRP. InfluxQL no InfluxDB 2 requer DBRP e autenticação apropriados; Flux requer uma versão do InfluxDB que o suporte.
+
+Na demo, mantenha o período fixo em 01/01/2030. Clique no ranking e volte ao dashboard para selecionar outra origem. A consulta Flux usa os dois minutos finais do período selecionado e a última amostra de sucesso; sem amostra correspondente, não recupera slots antigos como atuais. O detalhamento não é retroativo aos dados agregados anteriores à atualização do coletor. O painel InfluxQL básico mantém a limitação anterior de mostrar a última amostra dentro da janela, potencialmente antiga.
+
+`grafana/operator.js` e `grafana/accesses.js` são as fontes visuais. Execute `python scripts/build_dashboards.py` para regenerar os JSON novos após editá-las. A renderização e os cliques da demo foram exercitados no Grafana; a edição pública não foi validada contra firewall ou InfluxDB reais nesta atualização. O orçamento de hostnames permanece compartilhado: seis tarefas por ciclo, não necessariamente seis requisições HTTP, pois login/retries podem adicionar requisições.
 
 ## Segurança, limites e reversão
 
@@ -74,15 +114,15 @@ O painel mostra consumo estimado e última amostra de sucesso, não um SLA. A ú
 
 ## Fontes e escopo público
 
-Lista explícita de reaproveitamento: somente `collector.py` e `enrichment.py`. `test_collector.py` e `requirements.txt` foram consultados para entender os contratos, mas a suíte foi refeita e as versões foram verificadas no PyPI. Lista de publicação desta entrega: esses dois módulos, `test_collector.py`, `requirements.txt`, `.gitignore`, este README, `fixtures/before.txt`, `fixtures/after.txt`, os dois JSON de `examples/` e `grafana/dashboard.json`. Arquivos de configuração real e gerados durante a execução não integram essa lista.
+A edição pública mantém código reutilizável autorizado e seus contratos, exemplos/fixtures sintéticos, testes e dashboards parametrizados. As fontes visuais foram generalizadas, sem nomes de operadoras, UIDs, URLs ou dados da instalação original. O catálogo de aplicações de terceiro não é redistribuído. Configurações privadas, unidades de serviço, documentação de implantação e evidências do ambiente de origem não são publicadas.
 
-Foram reaproveitados exclusivamente os módulos de coleta e enriquecimento autorizados, após leitura e adaptação. Configurações privadas, catálogos, dashboards exportados, unidades de serviço, implantação, evidências e documentação do ambiente de origem ficaram de fora. Fixtures, testes, exemplos e painel desta pasta são próprios desta versão pública. Não foram encontrados cabeçalhos de licença nos módulos de origem selecionados; dependências mantêm suas próprias licenças.
+Os PNGs permitidos pelo verificador de publicação têm caminhos e hashes explícitos após revisão visual. Qualquer outra imagem/binário exige nova revisão: um scan de texto não examina pixels. Testes e geração são reproduzíveis a partir do clone, sem acesso ao ambiente de origem. Não foram encontrados cabeçalhos de licença nos módulos de origem selecionados; dependências mantêm suas próprias licenças.
 
 Referências de dependências, consultadas em 01/12/2026:
 - https://pypi.org/pypi/paramiko/json
 - https://pypi.org/pypi/dnspython/json
 
-A validação fornecida é offline. Ela não demonstra implantação, coleta em produção, compatibilidade com uma versão específica do FortiOS ou renderização no Grafana.
+A suíte e a coleta demonstrativa são offline. Os screenshots comprovam somente renderização e navegação com dados sintéticos no Grafana local, não implantação, coleta em produção ou compatibilidade com uma versão específica do FortiOS.
 
 ## Licença
 
