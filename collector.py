@@ -88,7 +88,8 @@ def aggregate(old, new, elapsed):
     if not math.isfinite(elapsed) or elapsed <= 0:
         raise ValueError('Sample interval must be positive')
     rows = defaultdict(lambda: {'upload_bps': 0.0, 'download_bps': 0.0, 'sessions': 0, 'matched_sessions': 0, 'users': set(),
-                              'destinations': defaultdict(float), 'apps': defaultdict(float), 'dominant_sessions': {}})
+                              'destinations': defaultdict(float), 'apps': defaultdict(float), 'dominant_sessions': {},
+                              'groups': defaultdict(lambda: {'download_bps': 0.0, 'upload_bps': 0.0, 'sessions': 0})})
     for key, (up, down, user, ip, link, dst, app) in new.items():
         row = rows[link, ip]
         row['sessions'] += 1
@@ -103,6 +104,11 @@ def aggregate(old, new, elapsed):
         row['upload_bps'] += upload
         row['download_bps'] += download
         traffic = upload + download
+        if traffic > 0:
+            group = row['groups'][dst, app]
+            group['download_bps'] += download
+            group['upload_bps'] += upload
+            group['sessions'] += 1
         row['destinations'][dst] += traffic
         row['apps'][dst, app] += traffic
         previous_best = row['dominant_sessions'].get((dst, app))
@@ -122,7 +128,7 @@ def enrich(rows, links, apps, asn_lookup=None, hostnames=None):
         app = max(candidates, key=candidates.get, default='0')
         row.update(destination_ip=dst, application_id=app,
                    application=apps.get(app, 'ID ' + app) if app != '0' else 'Não identificada',
-                   destination_asn='-', destination_hostname='-')
+                   destination_asn='-', destination_hostname='-', details=[])
     for link in links:
         ordered = sorted((row for (idx, _), row in rows.items() if idx == link),
                          key=lambda row: row['download_bps'] + row['upload_bps'], reverse=True)
@@ -132,6 +138,32 @@ def enrich(rows, links, apps, asn_lookup=None, hostnames=None):
             if hostnames is not None:
                 selected = row['dominant_sessions'].get((row['destination_ip'], row['application_id']))
                 row['destination_hostname'] = hostnames.get(selected[1] if selected else None)
+            row['details'] = detail_groups(row, apps, hostnames)
+
+
+def detail_groups(row, apps, hostnames=None):
+    """Top five measured destination/application groups, plus an exact remainder."""
+    ordered = sorted(row['groups'].items(), key=lambda item: (-(item[1]['download_bps'] + item[1]['upload_bps']), item[0]))
+    result = []
+    unavailable = {'-', 'Não observado', 'Indisponível', 'Consultando...'}
+    for (dst, app), amounts in ordered[:5]:
+        name = apps.get(app, 'ID ' + app) if app != '0' else 'Não identificada'
+        generic = name in {'SSL', 'HTTP', 'HTTPS', 'QUIC', 'DNS'} or name.startswith(('SSL_', 'HTTP.BROWSER_'))
+        selected = row['dominant_sessions'].get((dst, app))
+        hostname = hostnames.get(selected[1] if selected else None) if hostnames else '-'
+        known_app = app != '0' and app in apps and not generic
+        evidence = 'FortiGate' if known_app else ('Domínio em sessão' if hostname not in unavailable else 'Não identificado')
+        display = name if known_app else (hostname if hostname not in unavailable else 'Não identificado')
+        result.append(dict(amounts, destination_ip=dst, application_id=app, application=name,
+                           destination_hostname=hostname, service=display, evidence=evidence))
+    if len(ordered) > 5:
+        remainder = [value for _, value in ordered[5:]]
+        result.append({'destination_ip': '-', 'application_id': '-', 'application': '-',
+                       'destination_hostname': '-', 'service': 'Outros destinos', 'evidence': 'Agrupado',
+                       **{field: sum(value[field] for value in remainder)
+                          for field in ('download_bps', 'upload_bps', 'sessions')}})
+    return result
+
 
 
 def tag(value):
@@ -150,6 +182,14 @@ def line_protocol(rows, links, timestamp_ns, elapsed, dump_seconds):
         for name in ('destination_ip', 'destination_asn', 'application_id', 'application', 'destination_hostname'):
             fields += ',' + name + '=' + string(row.get(name, '-'))
         lines.append('fortigate_consumer,device=observer,wan={},ip={} {} {}'.format(tag(links[link]), tag(ip), fields, timestamp_ns))
+        for slot, detail in enumerate(row.get('details', []), 1):
+            detail_fields = 'download_bps={:.6f},upload_bps={:.6f},total_bps={:.6f},sessions={}i,user={}'.format(
+                detail['download_bps'], detail['upload_bps'], detail['download_bps'] + detail['upload_bps'],
+                detail['sessions'], string(', '.join(sorted(row['users'])) or '-'))
+            for name in ('destination_ip', 'application_id', 'application', 'destination_hostname', 'service', 'evidence'):
+                detail_fields += ',' + name + '=' + string(detail[name])
+            lines.append('fortigate_consumer_detail,device=observer,wan={},ip={},slot={} {} {}'.format(
+                tag(links[link]), tag(ip), slot, detail_fields, timestamp_ns))
     for link, name in links.items():
         these = [r for (idx, _), r in rows.items() if idx == link]
         fields = 'success=1i,hosts={}i,sessions={}i,matched_sessions={}i,interval_seconds={:.6f},dump_seconds={:.6f}'.format(
