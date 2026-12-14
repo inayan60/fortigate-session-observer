@@ -164,9 +164,9 @@ def build(demo=False):
                         'url': '?${__url_time_range}&var-origem=${__data.fields.ip}&var-wan='+wan+'&viewPanel=panel-55'}]})
     detail_code = (ROOT/'grafana/accesses.js').read_text(encoding='utf-8')
     if demo:
-        detail_rows = [dict(rs, wan=link, slot=str(i+1), service=service, evidence=evidence,
+        detail_rows = [dict(ip=rs['ip'], wan=link, slot=str(i+1), service=service, evidence=evidence,
                             destination_ip=f'198.51.100.{80+i}' if i < 4 else '-',
-                            total_bps=rs['total_bps']*fraction,
+                            observed_user=rs['user'] if i < 3 else '-', total_bps=rs['total_bps']*fraction,
                             _time=int(datetime(2030, 1, 1, 9, 10, tzinfo=timezone.utc).timestamp()*1000))
                        for link in ('wan1', 'wan2') for rs in sample_rows(link)
                        for i, (service, evidence, fraction) in enumerate([
@@ -176,14 +176,14 @@ def build(demo=False):
         detail_targets = target_frames([rows_frame('A', detail_rows)])
         detail_code = detail_code.replace('rows.sort(', 'rows=rows.filter(r=>r.ip===selected && r.wan===wan);\nrows.sort(')
         detail_code = detail_code.replace('Também é possível selecionar o IP nas tabelas de detalhes.',
-                                          'Na demo, volte ao dashboard e selecione outro usuário no ranking.')
+                                          'Na demo, volte ao dashboard e selecione outra origem no ranking.')
     else:
         detail_targets = [query(snapshot_query('wan1', 'fortigate_consumer_detail', selected=True), 'A', ds)]
-    detail_panel = {'id': 55, 'title': 'Acessos do usuário · '+('DEMO fictícia' if demo else 'selecione no ranking'),
+    detail_panel = {'id': 55, 'title': 'Acessos por IP de origem · '+('DEMO fictícia' if demo else 'selecione no ranking'),
                     'type': 'volkovlabs-echarts-panel', 'transparent': True,
                     'gridPos': {'x': 0, 'y': 38, 'w': 24, 'h': 12}, 'datasource': ds,
                     'targets': detail_targets, 'fieldConfig': {'defaults': {}, 'overrides': []}, 'options': chart_options(detail_code)}
-    panels.append({'id': 54, 'type': 'row', 'title': 'Acessos por usuário', 'collapsed': True,
+    panels.append({'id': 54, 'type': 'row', 'title': 'Acessos por IP de origem', 'collapsed': True,
                    'gridPos': {'x': 0, 'y': 37, 'w': 24, 'h': 1}, 'panels': [detail_panel]})
     if demo:
         for panel in panels:

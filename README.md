@@ -6,9 +6,9 @@ Estimativas de consumo IPv4 por origem e interface de saída, calculadas pela di
 
 ## Dashboard e demonstração
 
-Visão por WAN com superfícies transparentes, download/upload e ranking. As tabelas permanecem diretamente acessíveis. Clique no nome ou na barra do usuário para abrir aplicações/domínios, IPs de destino e taxas estimadas, sem acrescentar números à tela principal.
+Visão por WAN com superfícies transparentes, download/upload e ranking. As tabelas permanecem diretamente acessíveis. Selecione uma origem no ranking para ver aplicações, domínios, IPs de destino e taxas estimadas daquela origem.
 
-**Capturas reais de uma instância Grafana 12.1.1 local isolada, com Business Charts 7.0.0 e TestData. Todos os usuários, IPs, domínios, aplicações e séries de tráfego são fictícios. Não houve conexão com firewall ou banco de produção.** Os PNGs foram recortados e seus metadados removidos, sem substituir conteúdo de uma captura real.
+**Ilustrações sintéticas de uma versão anterior do dashboard**, capturadas em Grafana 12.1.1 local com Business Charts 7.0.0 e TestData. Todos os usuários, IPs, domínios, aplicações e séries de tráfego são fictícios. As imagens podem mostrar títulos e rótulos anteriores.
 
 ### Visão geral
 
@@ -18,7 +18,7 @@ Visão por WAN com superfícies transparentes, download/upload e ranking. As tab
 
 ![Tabela sintética com endereços de documentação e domínios example.invalid](docs/images/dashboard-consumers.png)
 
-### Acessos de um usuário
+### Acessos por IP de origem
 
 ![Detalhe sintético com aplicação, destino e evidência explícita](docs/images/dashboard-user-accesses.png)
 
@@ -38,14 +38,16 @@ FortiGate SSH → parser de sessões → delta de bytes/tempo → agregação po
 - `enrichment.py`: cache ASN com consultas DNS limitadas e consulta de hostname nos logs HTTPS. O hostname exige correspondência de sessão, origem, destino, portas e protocolo; não é inferido de um IP compartilhado.
 - `fixtures/`: duas amostras inteiramente sintéticas com duas saídas, sessão nova, reset, fluxo de entrada e bloco incompleto.
 - `grafana/dashboard.json`: painel básico InfluxQL anterior, preservado para compatibilidade.
-- `grafana/dashboard-flux.json`: visão por WAN e detalhamento por usuário, com fonte escolhida na importação.
-- `grafana/dashboard-demo.json`: demonstração sintética usando TestData; reproduz os prints sem firewall, banco ou credenciais.
+- `grafana/dashboard-flux.json`: visão por WAN e detalhamento por IP de origem, com fonte escolhida na importação.
+- `grafana/dashboard-demo.json`: demonstração sintética usando TestData, sem firewall, banco ou credenciais.
 
 ### Detalhamento sem atribuição indevida
 
 `fortigate_consumer` mantém o total por origem/WAN e seu destino principal, que **não explica sozinho todo o consumo**. O novo measurement `fortigate_consumer_detail` guarda até cinco pares destino/aplicação para cada uma das vinte principais origens por WAN. Um sexto slot, **Outros destinos**, soma exatamente o restante medido. Destinos/aplicações são fields, não tags de cardinalidade aberta.
 
 Agregados, detalhes e heartbeat compartilham timestamp. As consultas Flux exigem correspondência com a amostra recente, evitando exibir grupos antigos como atuais. O detalhe distingue aplicação reconhecida, domínio observado numa sessão e **Não identificado**; não infere serviços por ASN, SSL ou navegador. Um domínio observado na sessão predominante é evidência dessa conexão, não de todas as conexões do grupo. A correlação não valida o início temporal da sessão contra eventual reutilização futura do identificador/fluxo.
+
+O IP de origem identifica a origem observada na amostra. O painel exibe **Usuário observado** em um detalhe somente quando todas as sessões com delta positivo do grupo registram o mesmo usuário válido nas duas amostras. Sessões novas, com reset ou sem tráfego medido ficam fora desse cálculo. **Outros destinos** fica sem identificação. O painel lê o campo `observed_user` e ignora o campo legado `user` dos detalhes já gravados. O campo `user` de `fortigate_consumer` continua representando os usuários agregados por IP e WAN. A confirmação da identidade de uma pessoa exige evidência independente.
 
 ## Execução offline
 
@@ -94,15 +96,17 @@ Instale **Business Charts 7.x** (`volkovlabs-echarts-panel`, Grafana 11/12), ou 
 
 | Arquivo | Fonte | Finalidade |
 |---|---|---|
-| `grafana/dashboard-demo.json` | TestData integrado ao Grafana | Demo sem firewall, banco ou credenciais; reproduz os prints. |
+| `grafana/dashboard-demo.json` | TestData integrado ao Grafana | Demo sem firewall, banco ou credenciais. |
 | `grafana/dashboard-flux.json` | InfluxDB com Flux | Visão por WAN e detalhes do coletor. |
 | `grafana/dashboard.json` | InfluxDB com InfluxQL | Painel básico anterior. |
 
 Na versão Flux, ajuste a constante oculta `bucket` ao nome do seu bucket. `wan1`/`wan2` são exemplos; adapte filtros e rótulos se as interfaces forem outras. Esta edição mostra **somas estimadas de sessões**, não contadores autoritativos de interface. Os dashboards não criam datasource, bucket, retenção, permissões ou DBRP. InfluxQL no InfluxDB 2 requer DBRP e autenticação apropriados; Flux requer uma versão do InfluxDB que o suporte.
 
+O filtro de IP/WAN seleciona os dados exibidos. A autorização de cada leitor exige controle de acesso explícito no datasource e nos dados que ele pode consultar.
+
 Na demo, mantenha o período fixo em 01/01/2030. Clique no ranking e volte ao dashboard para selecionar outra origem. A consulta Flux usa os dois minutos finais do período selecionado e a última amostra de sucesso; sem amostra correspondente, não recupera slots antigos como atuais. O detalhamento não é retroativo aos dados agregados anteriores à atualização do coletor. O painel InfluxQL básico mantém a limitação anterior de mostrar a última amostra dentro da janela, potencialmente antiga.
 
-`grafana/operator.js` e `grafana/accesses.js` são as fontes visuais. Execute `python scripts/build_dashboards.py` para regenerar os JSON novos após editá-las. A renderização e os cliques da demo foram exercitados no Grafana; a edição pública não foi validada contra firewall ou InfluxDB reais nesta atualização. O orçamento de hostnames permanece compartilhado: seis tarefas por ciclo, não necessariamente seis requisições HTTP, pois login/retries podem adicionar requisições.
+`grafana/operator.js` e `grafana/accesses.js` são as fontes visuais. Execute `python scripts/build_dashboards.py` para regenerar os JSON após editá-las. Os destinos principais das origens elegíveis nas WANs têm prioridade no orçamento compartilhado de hostnames. O limite é de seis tarefas por ciclo. Login e novas tentativas podem acrescentar requisições HTTP.
 
 ## Segurança, limites e reversão
 
@@ -122,7 +126,7 @@ Referências de dependências, consultadas em 01/12/2026:
 - https://pypi.org/pypi/paramiko/json
 - https://pypi.org/pypi/dnspython/json
 
-A suíte e a coleta demonstrativa são offline. Os screenshots comprovam somente renderização e navegação com dados sintéticos no Grafana local, não implantação, coleta em produção ou compatibilidade com uma versão específica do FortiOS.
+A suíte e a coleta demonstrativa são offline. As imagens históricas documentam a renderização e a navegação da demo sintética anterior no Grafana local.
 
 ## Licença
 

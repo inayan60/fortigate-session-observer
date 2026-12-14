@@ -21,6 +21,7 @@ from enrichment import ASNLookup, HostnameLookup
 LOG = logging.getLogger('session-observer')
 PROMPT = re.compile(r'(?:^|\n)[^\n\r]{1,150} [#$]\s*$')
 ERROR = re.compile(r'Command fail|command parse error|Permission denied|Unknown action', re.I)
+UNKNOWN_USERS = {'', '-', '--', 'n/a', 'unknown', 'none', 'null', '(null)', 'undefined'}
 
 
 def read_prompt(channel, timeout=45):
@@ -106,6 +107,11 @@ def aggregate(old, new, elapsed):
         traffic = upload + download
         if traffic > 0:
             group = row['groups'][dst, app]
+            observed_user = user if user == previous[2] and user.casefold() not in UNKNOWN_USERS else '-'
+            if group['sessions'] == 0:
+                group['observed_user'] = observed_user
+            elif group['observed_user'] != observed_user:
+                group['observed_user'] = '-'
             group['download_bps'] += download
             group['upload_bps'] += upload
             group['sessions'] += 1
@@ -129,6 +135,7 @@ def enrich(rows, links, apps, asn_lookup=None, hostnames=None):
         row.update(destination_ip=dst, application_id=app,
                    application=apps.get(app, 'ID ' + app) if app != '0' else 'Não identificada',
                    destination_asn='-', destination_hostname='-', details=[])
+    top_rows = []
     for link in links:
         ordered = sorted((row for (idx, _), row in rows.items() if idx == link),
                          key=lambda row: row['download_bps'] + row['upload_bps'], reverse=True)
@@ -138,7 +145,10 @@ def enrich(rows, links, apps, asn_lookup=None, hostnames=None):
             if hostnames is not None:
                 selected = row['dominant_sessions'].get((row['destination_ip'], row['application_id']))
                 row['destination_hostname'] = hostnames.get(selected[1] if selected else None)
-            row['details'] = detail_groups(row, apps, hostnames)
+            top_rows.append(row)
+    # Give every WAN's primary destinations first use of the shared hostname budget.
+    for row in top_rows:
+        row['details'] = detail_groups(row, apps, hostnames)
 
 
 def detail_groups(row, apps, hostnames=None):
@@ -159,7 +169,7 @@ def detail_groups(row, apps, hostnames=None):
     if len(ordered) > 5:
         remainder = [value for _, value in ordered[5:]]
         result.append({'destination_ip': '-', 'application_id': '-', 'application': '-',
-                       'destination_hostname': '-', 'service': 'Outros destinos', 'evidence': 'Agrupado',
+                       'destination_hostname': '-', 'service': 'Outros destinos', 'evidence': 'Agrupado', 'observed_user': '-',
                        **{field: sum(value[field] for value in remainder)
                           for field in ('download_bps', 'upload_bps', 'sessions')}})
     return result
@@ -183,9 +193,9 @@ def line_protocol(rows, links, timestamp_ns, elapsed, dump_seconds):
             fields += ',' + name + '=' + string(row.get(name, '-'))
         lines.append('fortigate_consumer,device=observer,wan={},ip={} {} {}'.format(tag(links[link]), tag(ip), fields, timestamp_ns))
         for slot, detail in enumerate(row.get('details', []), 1):
-            detail_fields = 'download_bps={:.6f},upload_bps={:.6f},total_bps={:.6f},sessions={}i,user={}'.format(
+            detail_fields = 'download_bps={:.6f},upload_bps={:.6f},total_bps={:.6f},sessions={}i,observed_user={}'.format(
                 detail['download_bps'], detail['upload_bps'], detail['download_bps'] + detail['upload_bps'],
-                detail['sessions'], string(', '.join(sorted(row['users'])) or '-'))
+                detail['sessions'], string(detail.get('observed_user', '-')))
             for name in ('destination_ip', 'application_id', 'application', 'destination_hostname', 'service', 'evidence'):
                 detail_fields += ',' + name + '=' + string(detail[name])
             lines.append('fortigate_consumer_detail,device=observer,wan={},ip={},slot={} {} {}'.format(
