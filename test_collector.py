@@ -15,9 +15,10 @@ LINKS = {7: 'wan1', 8: 'wan2'}
 
 
 def flow(serial='abc', up=100, down=200, src=12, dst=7,
-         ip='192.0.2.10', destination='192.0.2.80', app='1001'):
+         ip='192.0.2.10', destination='192.0.2.80', app='1001', user='demo@example.invalid'):
+    identity = f'user={user}\n' if user else ''
     return (f'session info: proto=6\nstatistic(bytes/packets/allow_err): org={up}/1/0 reply={down}/2/0\n'
-            f'dev={src}->{dst}/7->12\nserial={serial}\nuser=demo@example.invalid\n'
+            f'dev={src}->{dst}/7->12\nserial={serial}\n{identity}'
             f'hook=post dir=org act=snat {ip}:1234->{destination}:443\napp={app}\n')
 
 
@@ -248,6 +249,183 @@ class CollectorTests(unittest.TestCase):
                     self.assertEqual(lookup.get('192.0.2.82'), 'Indisponível')
             finally:
                 lookup.close()
+
+    def test_detail_groups_preserve_directional_totals_and_separate_apps(self):
+        links = {7: 'wan1'}
+        before = flow('aaa', app='1') + flow('bbb', app='2') + flow('ccc', app='1')
+        after = flow('aaa', up=150, down=500, app='1') + flow('bbb', up=200, down=400, app='2') + flow('ccc', up=120, down=300, app='1')
+        rows = aggregate(parse(before, links), parse(after, links), 10)
+        enrich(rows, links, {'1': 'Google.Maps', '2': 'Microsoft.Teams'})
+        row = rows[7, '192.0.2.10']
+        self.assertEqual(len(row['details']), 2)
+        self.assertEqual({r['application_id'] for r in row['details']}, {'1', '2'})
+        for field in ('download_bps', 'upload_bps'):
+            self.assertAlmostEqual(sum(r[field] for r in row['details']), row[field])
+        self.assertEqual(sum(r['sessions'] for r in row['details']), 3)
+        payload = line_protocol(rows, links, 123, 10, 1)
+        detail = [line for line in payload.splitlines() if line.startswith('fortigate_consumer_detail,')]
+        self.assertEqual(len(detail), 2)
+        self.assertTrue(all(line.endswith(' 123') for line in detail))
+        self.assertTrue(all('application_id=' not in line.split(' ')[0] for line in detail))
+
+
+    def test_detail_limit_keeps_exact_remainder_and_no_zero_groups(self):
+        links = {7: 'wan1'}
+        before = ''.join(flow(format(i + 1, 'x'), destination='203.0.113.' + str(i + 1)) for i in range(8))
+        after = ''.join(flow(format(i + 1, 'x'), down=200 + i * 100, destination='203.0.113.' + str(i + 1)) for i in range(8))
+        rows = aggregate(parse(before, links), parse(after, links), 10)
+        enrich(rows, links, {})
+        row = rows[7, '192.0.2.10']
+        self.assertEqual(len(row['details']), 6)
+        self.assertEqual(row['details'][-1]['service'], 'Outros destinos')
+        self.assertEqual(row['details'][-1]['evidence'], 'Agrupado')
+        self.assertTrue(all(detail['observed_user'] == 'demo@example.invalid' for detail in row['details'][:-1]))
+        self.assertEqual(row['details'][-1].get('observed_user', '-'), '-')
+        self.assertAlmostEqual(sum(r['download_bps'] for r in row['details']), row['download_bps'])
+        self.assertEqual(sum(r['sessions'] for r in row['details']), 7)
+        payload = line_protocol(rows, links, 123, 10, 1)
+        last_slot = next(line for line in payload.splitlines() if ',slot=6 ' in line)
+        self.assertIn(',observed_user="-"', last_slot)
+
+    def test_detail_observed_user_requires_agreement_in_both_samples(self):
+        alice, bob = 'alice@example.invalid', 'bob@example.invalid'
+        for case, previous_user, current_user, expected in [
+            ('stable', alice, alice, alice),
+            ('mixed', bob, bob, '-'),
+            ('missing before', '', alice, '-'),
+            ('missing after', alice, '', '-'),
+            ('placeholder', 'N/A', 'N/A', '-'),
+            ('changed', bob, alice, '-'),
+        ]:
+            with self.subTest(case=case):
+                common_user = 'N/A' if case == 'placeholder' else alice
+                before = (flow('aaa', user=common_user) + flow('bbb', user=previous_user) +
+                          flow('ccc', user=alice) + flow('ddd', down=300, user=alice) + flow('fff', user=common_user))
+                after = (flow('aaa', down=500, user=common_user) + flow('bbb', down=400, user=current_user) +
+                         flow('ccc', user=bob) + flow('ddd', user=bob) + flow('eee', down=900, user=bob) +
+                         flow('fff', down=250, user=common_user))
+                rows = aggregate(parse(before, LINKS), parse(after, LINKS), 10)
+                enrich(rows, LINKS, {})
+                detail, = rows[7, '192.0.2.10']['details']
+                self.assertEqual(detail['sessions'], 3)
+                self.assertEqual(detail.get('observed_user', '-'), expected)
+                consumer, detail_line, *_ = line_protocol(rows, LINKS, 123, 10, 1).splitlines()
+                aggregate_users = f'{common_user}, {bob}'
+                self.assertIn(f',user="{aggregate_users}"', consumer)
+                self.assertNotIn(',observed_user=', consumer)
+                self.assertNotIn(',user=', detail_line)
+                self.assertIn(f',observed_user="{expected}"', detail_line)
+
+
+    def test_detail_never_identifies_a_service_from_generic_signature_or_asn(self):
+        links = {7: 'wan1'}
+        for app, names in [('0', {}), ('15895', {'15895': 'SSL'}), ('34039', {'34039': 'HTTP.BROWSER_Chrome'}), ('999', {})]:
+            rows = aggregate(parse(flow(app=app), links), parse(flow(down=400, app=app), links), 10)
+            enrich(rows, links, names)
+            detail = rows[7, '192.0.2.10']['details'][0]
+            self.assertEqual(detail['service'], 'Não identificado')
+            self.assertEqual(detail['evidence'], 'Não identificado')
+
+
+    def test_detail_domain_is_explicitly_session_evidence(self):
+        class Lookup:
+            def begin_batch(self):
+                pass
+
+            def get(self, key):
+                self.key = key
+                return 'observed.example' if key else '-'
+
+        lookup = Lookup()
+        links = {7: 'wan1'}
+        rows = aggregate(parse(flow(app='0'), links), parse(flow(down=400, app='0'), links), 10)
+        enrich(rows, links, {}, hostnames=lookup)
+        detail = rows[7, '192.0.2.10']['details'][0]
+        self.assertEqual(detail['service'], 'observed.example')
+        self.assertEqual(detail['evidence'], 'Domínio em sessão')
+        self.assertEqual(lookup.key[2:6], ('192.0.2.10', '1234', '192.0.2.80', '443'))
+
+
+    def test_detail_resets_new_sessions_and_wans_do_not_mix(self):
+        links = {7: 'wan1', 8: 'wan2'}
+        before = flow('aaa', down=300) + flow('bbb', dst=8)
+        after = flow('aaa', down=200) + flow('bbb', dst=8, down=400) + flow('ccc', down=900)
+        rows = aggregate(parse(before, links), parse(after, links), 10)
+        enrich(rows, links, {})
+        self.assertEqual(rows[7, '192.0.2.10']['details'], [])
+        self.assertEqual(len(rows[8, '192.0.2.10']['details']), 1)
+        self.assertEqual(rows[8, '192.0.2.10']['details'][0]['download_bps'], 160)
+
+
+    def test_detail_bound_is_per_wan_and_one_hostname_budget_per_batch(self):
+        class Lookup:
+            def __init__(self):
+                self.batches = 0
+
+            def begin_batch(self):
+                self.batches += 1
+
+            def get(self, key):
+                return 'Indisponível'
+
+        links = {7: 'wan1', 8: 'wan2'}
+        before = ''.join(flow(format(i + 1, 'x'), dst=link, ip='192.0.2.' + str(i + 1))
+                         for link in links for i in range(21))
+        after = ''.join(flow(format(i + 1, 'x'), dst=link, ip='192.0.2.' + str(i + 1), down=300 + i)
+                        for link in links for i in range(21))
+        lookup = Lookup()
+        rows = aggregate(parse(before, links), parse(after, links), 10)
+        enrich(rows, links, {}, hostnames=lookup)
+        self.assertEqual(lookup.batches, 1)
+        for link in links:
+            self.assertEqual(sum(bool(row['details']) for (idx, _), row in rows.items() if idx == link), 20)
+            self.assertEqual(rows[link, '192.0.2.1']['details'], [])
+        payload = line_protocol(rows, links, 123, 10, 1)
+        lines = payload.splitlines()
+        self.assertEqual(len({line.split(' ')[0] for line in lines}), len(lines))
+        self.assertTrue(all(line.endswith(' 123') for line in lines))
+
+    def test_primary_hostname_lookups_precede_details_across_wans(self):
+        sessions = [
+            (7, '192.0.2.10', '203.0.113.1', 700), (7, '192.0.2.10', '203.0.113.2', 600),
+            (7, '192.0.2.10', '203.0.113.3', 500), (7, '192.0.2.10', '203.0.113.4', 400),
+            (7, '192.0.2.10', '203.0.113.5', 300), (7, '192.0.2.11', '203.0.113.6', 800),
+            (8, '192.0.2.12', '203.0.113.7', 900),
+        ]
+        before = ''.join(flow(str(i), dst=wan, ip=ip, destination=destination)
+                         for i, (wan, ip, destination, _) in enumerate(sessions))
+        after = ''.join(flow(str(i), dst=wan, ip=ip, destination=destination, down=down)
+                        for i, (wan, ip, destination, down) in enumerate(sessions))
+        rows = aggregate(parse(before, LINKS), parse(after, LINKS), 10)
+        lookup = HostnameLookup({'host': 'firewall.example.invalid'}, '')
+        self.addCleanup(lookup.close)
+        with patch.object(lookup.pool, 'submit') as submit:
+            enrich(rows, LINKS, {}, hostnames=lookup)
+        destinations = [call.args[1][4] for call in submit.call_args_list]
+        self.assertEqual(destinations, ['203.0.113.' + suffix for suffix in ('1', '6', '7', '2', '3', '4')])
+        self.assertTrue(all(row['destination_hostname'] == 'Consultando...' for row in rows.values()))
+        self.assertEqual(rows[7, '192.0.2.10']['details'][-1]['destination_hostname'], 'Não observado')
+
+
+    def test_detail_ties_are_stable_and_shrinking_sample_has_no_old_slot(self):
+        links = {7: 'wan1'}
+        before = flow('aaa', destination='203.0.113.2') + flow('bbb', destination='203.0.113.1')
+        after = flow('aaa', destination='203.0.113.2', down=300) + flow('bbb', destination='203.0.113.1', down=300)
+        rows = aggregate(parse(before, links), parse(after, links), 3)
+        enrich(rows, links, {})
+        self.assertEqual([r['destination_ip'] for r in rows[7, '192.0.2.10']['details']], ['203.0.113.1', '203.0.113.2'])
+        surviving = parse(flow('aaa', destination='203.0.113.2', down=400), links)
+        smaller = aggregate(parse(after, links), surviving, 3)
+        enrich(smaller, links, {})
+        detail = [line for line in line_protocol(smaller, links, 456, 3, 1).splitlines()
+                  if line.startswith('fortigate_consumer_detail,')]
+        self.assertEqual(len(detail), 1)
+        self.assertIn(',slot=1 ', detail[0])
+        self.assertTrue(detail[0].endswith(' 456'))
+        row = smaller[7, '192.0.2.10']
+        self.assertAlmostEqual(round(row['download_bps'], 6),
+                               sum(round(r['download_bps'], 6) for r in row['details']), places=5)
+
 
     def test_dashboard_is_parameterized(self):
         dashboard = json.loads((Path(__file__).parent / 'grafana' / 'dashboard.json').read_text(encoding='utf-8'))
